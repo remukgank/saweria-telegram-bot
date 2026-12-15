@@ -1,7 +1,8 @@
 # Bot Telegram Saweria
 
 Notifikasi donasi masuk real-time (webhook resmi Saweria) + menu Telegram:
-💰 Saldo · 🧾 Transaksi Terakhir (pagination inline) · 🔗 Link Donasi + QR · ❓ Bantuan.
+💰 Saldo · 🧾 Transaksi Terakhir (pagination inline) · 🏧 Cairkan ·
+🔗 Link Donasi + QR · ❓ Bantuan.
 
 Satu file `bot.py`, hanya stdlib Python 3.10+ (QR opsional: `pip install qrcode[pil]`).
 Bot hanya melayani `ADMIN_CHAT_ID`; chat lain diabaikan.
@@ -19,7 +20,13 @@ Bot hanya melayani `ADMIN_CHAT_ID`; chat lain diabaikan.
   dijalankan lewat Chromium headless di box (`saweria_fetch.mjs`,
   puppeteer-core + stealth UA/`navigator.webdriver`).
   JWT berlaku ±72 jam — token harus diperbarui berkala; bot akan bilang
-  kalau token kedaluwarsa. Pencairan/pengaturan tetap lewat web.
+  kalau token kedaluwarsa.
+- **Cairkan**: menu 🏧 menampilkan saldo siap cair, biaya, dan bersih
+  diterima, lalu mencairkan ke tujuan terdaftar lewat
+  `POST /donations/disburse` dengan konfirmasi dua langkah dan cek ulang
+  saldo sebelum eksekusi. Tujuan tidak bisa diganti dari bot; di bawah
+  minimum pencairan tombol eksekusi tidak ditampilkan. Pengaturan lain
+  tetap lewat web.
 
 ## Pasang di box InstaBox
 

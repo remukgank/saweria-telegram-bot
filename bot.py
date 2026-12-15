@@ -64,11 +64,17 @@ PAGE_SIZE = 5
 MENU = {
     "keyboard": [
         [{"text": "💰 Saldo"}, {"text": "🧾 Transaksi Terakhir"}],
-        [{"text": "🔗 Link Donasi"}, {"text": "❓ Bantuan"}],
+        [{"text": "🏧 Cairkan"}, {"text": "🔗 Link Donasi"}],
+        [{"text": "❓ Bantuan"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
 }
+
+CASHOUT_MIN = 50000
+CASHOUT_FEE = 5000
+# chat_id -> amount yang menunggu kode OTP 2FA (hanya bila TOTP aktif)
+PENDING_OTP = {}
 
 
 def log(*args):
@@ -141,8 +147,8 @@ FETCH_HELPER = os.path.join(
 )
 
 
-def saweria_get(path):
-    """GET ke backend.saweria.co lewat Chromium headless (saweria_fetch.mjs).
+def saweria_req(path, method="GET", payload=None):
+    """Request ke backend.saweria.co lewat Chromium headless (saweria_fetch.mjs).
 
     Cloudflare memblokir klien non-browser dari IP server, jadi request
     dijalankan dari dalam halaman browser asli di box.
@@ -150,10 +156,12 @@ def saweria_get(path):
     if not SAWERIA_TOKEN:
         raise SaweriaError("SAWERIA_TOKEN belum diisi di file env.")
     env = dict(os.environ, SAWERIA_TOKEN=SAWERIA_TOKEN)
+    cmd = ["node", FETCH_HELPER, path, method]
+    if payload is not None:
+        cmd.append(json.dumps(payload))
     try:
         proc = subprocess.run(
-            ["node", FETCH_HELPER, path],
-            capture_output=True, text=True, timeout=120, env=env,
+            cmd, capture_output=True, text=True, timeout=120, env=env,
         )
     except Exception as exc:
         raise SaweriaError(f"Gagal menjalankan helper browser: {exc}") from exc
@@ -182,11 +190,18 @@ def saweria_get(path):
             "Ambil token baru dari browser lalu perbarui SAWERIA_TOKEN di box."
         )
     if status != 200:
-        raise SaweriaError(f"API Saweria error HTTP {status}.")
+        msg = body.get("message") if isinstance(body, dict) else None
+        raise SaweriaError(
+            f"API Saweria error HTTP {status}" + (f": {msg}" if msg else ".")
+        )
     data = body.get("data", body) if isinstance(body, dict) else body
     if isinstance(data, dict) and "data" in data:
         data = data["data"]
     return data
+
+
+def saweria_get(path):
+    return saweria_req(path)
 
 
 def get_balance():
@@ -327,6 +342,102 @@ def transactions_view(page):
     return text, markup
 
 
+def cashout_info():
+    """(available, bank_dict, totp_aktif) untuk menu Cairkan."""
+    available = _amount_of(
+        get_available_balance(), "available_balance", "available-balance", "balance"
+    )
+    bank = saweria_get("/auth/bank_info") or {}
+    user = saweria_get("/users") or {}
+    return available, bank, bool(user.get("totp"))
+
+
+def _bank_label(bank):
+    code = html.escape(str(bank.get("bank_code") or "-"))
+    holder = html.escape(str(bank.get("account_holder_name") or "-"))
+    tail = str(bank.get("account_number") or "")[-4:]
+    return f"{code} ···{tail} a.n. {holder}"
+
+
+def cashout_view():
+    available, bank, _totp = cashout_info()
+    amount = int(available)
+    lines = [
+        "🏧 <b>CAIRKAN SALDO</b>",
+        "",
+        f"💵 Siap cair     <b>{rupiah(amount)}</b>",
+        f"🧾 Biaya         {rupiah(CASHOUT_FEE)}",
+        f"✅ Diterima      <b>{rupiah(amount - CASHOUT_FEE)}</b>",
+        f"🎯 Tujuan        {_bank_label(bank)}",
+        "",
+    ]
+    if amount < CASHOUT_MIN:
+        lines.append(
+            f"⏳ Belum bisa cair — minimum {rupiah(CASHOUT_MIN)}, "
+            f"kurang <b>{rupiah(CASHOUT_MIN - amount)}</b> lagi."
+        )
+        return "\n".join(lines), None
+    lines.append("Cairkan semua saldo siap cair ke tujuan terdaftar?")
+    markup = {"inline_keyboard": [[
+        {"text": f"✅ Cairkan {rupiah(amount)}", "callback_data": f"co:confirm:{amount}"},
+        {"text": "❌ Batal", "callback_data": "co:cancel"},
+    ]]}
+    return "\n".join(lines), markup
+
+
+def cashout_confirm_view(amount):
+    _available, bank, totp = cashout_info()
+    lines = [
+        "⚠️ <b>KONFIRMASI PENCAIRAN</b>",
+        "",
+        f"💵 Nominal       <b>{rupiah(amount)}</b>",
+        f"🧾 Biaya         {rupiah(CASHOUT_FEE)}",
+        f"✅ Diterima      <b>{rupiah(amount - CASHOUT_FEE)}</b>",
+        f"🎯 Tujuan        {_bank_label(bank)}",
+        "",
+        "Tindakan ini tidak bisa dibatalkan sesudah dieksekusi.",
+    ]
+    if totp:
+        lines.append("Akunmu memakai 2FA — sesudah konfirmasi, bot akan meminta kode OTP 6 digit.")
+    markup = {"inline_keyboard": [[
+        {"text": "🔥 Ya, cairkan sekarang", "callback_data": f"co:exec:{amount}"},
+        {"text": "❌ Batal", "callback_data": "co:cancel"},
+    ]]}
+    return "\n".join(lines), markup
+
+
+def cashout_execute(chat_id, amount, otp=None):
+    """Eksekusi POST /donations/disburse sesudah cek ulang saldo."""
+    available, bank, totp = cashout_info()
+    if amount < CASHOUT_MIN:
+        raise SaweriaError(f"Nominal di bawah minimum {rupiah(CASHOUT_MIN)}.")
+    if amount > int(available):
+        raise SaweriaError(
+            f"Saldo siap cair berubah jadi {rupiah(available)} — pencairan dibatalkan, "
+            "buka menu Cairkan lagi untuk nominal terbaru."
+        )
+    if totp and not otp:
+        PENDING_OTP[chat_id] = amount
+        return (
+            "🔐 Akunmu memakai 2FA. Kirim kode OTP 6 digit dari aplikasi "
+            f"authenticator untuk mencairkan <b>{rupiah(amount)}</b>, "
+            "atau kirim /batal untuk membatalkan."
+        )
+    payload = {"amount": amount}
+    if otp:
+        payload["otp"] = otp
+    saweria_req("/donations/disburse", method="POST", payload=payload)
+    log("Pencairan dieksekusi:", amount)
+    return (
+        "✅ <b>PENCAIRAN DIAJUKAN</b>\n\n"
+        f"💵 Nominal       <b>{rupiah(amount)}</b>\n"
+        f"🧾 Biaya         {rupiah(CASHOUT_FEE)}\n"
+        f"✅ Diterima      <b>{rupiah(amount - CASHOUT_FEE)}</b>\n"
+        f"🎯 Tujuan        {_bank_label(bank)}\n\n"
+        "Cek menu Transaksi Terakhir untuk statusnya."
+    )
+
+
 def qr_png_bytes():
     try:
         import io
@@ -342,9 +453,10 @@ HELP_TEXT = (
     "❓ <b>BOT SAWERIA</b>\n\n"
     "💰 <b>Saldo</b> — total &amp; siap cair\n"
     "🧾 <b>Transaksi Terakhir</b> — riwayat dukungan &amp; pencairan\n"
+    "🏧 <b>Cairkan</b> — cairkan saldo ke tujuan terdaftar (konfirmasi 2 langkah)\n"
     "🔗 <b>Link Donasi</b> — link publik + QR code\n\n"
     "<blockquote>Notifikasi donasi masuk dikirim otomatis lewat webhook Saweria. "
-    "Pencairan &amp; pengaturan tetap lewat web saweria.co.</blockquote>"
+    "Pengaturan &amp; ganti rekening tetap lewat web saweria.co.</blockquote>"
 )
 
 
@@ -418,7 +530,13 @@ def handle_message(msg):
         log("Pesan dari non-admin diabaikan:", chat_id)
         return
     try:
-        if text in ("/start", "/menu"):
+        if chat_id in PENDING_OTP and text == "/batal":
+            PENDING_OTP.pop(chat_id, None)
+            tg_send(chat_id, "❌ Pencairan dibatalkan.", MENU)
+        elif chat_id in PENDING_OTP and text.isdigit() and len(text) == 6:
+            amount = PENDING_OTP.pop(chat_id)
+            tg_send(chat_id, cashout_execute(chat_id, amount, otp=text), MENU)
+        elif text in ("/start", "/menu"):
             tg_send(
                 chat_id,
                 "👋 <b>Bot Saweria siap!</b>\n\n"
@@ -431,6 +549,9 @@ def handle_message(msg):
         elif text in ("🧾 Transaksi Terakhir", "/transaksi"):
             view, markup = transactions_view(1)
             tg_send(chat_id, view, markup)
+        elif text in ("🏧 Cairkan", "/cairkan"):
+            view, markup = cashout_view()
+            tg_send(chat_id, view, markup or MENU)
         elif text in ("🔗 Link Donasi", "/link"):
             qr = qr_png_bytes()
             if qr:
@@ -455,13 +576,24 @@ def handle_callback(cb):
         tg_call("answerCallbackQuery", {"callback_query_id": cb["id"]})
     except Exception:
         pass
-    if not is_admin(chat_id) or not data.startswith("tx:"):
+    if not is_admin(chat_id):
         return
     try:
-        page = max(1, int(data.split(":", 1)[1]))
-        view, markup = transactions_view(page)
+        if data.startswith("tx:"):
+            page = max(1, int(data.split(":", 1)[1]))
+            view, markup = transactions_view(page)
+        elif data == "co:cancel":
+            PENDING_OTP.pop(chat_id, None)
+            view, markup = "❌ Pencairan dibatalkan.", None
+        elif data.startswith("co:confirm:"):
+            view, markup = cashout_confirm_view(int(data.rsplit(":", 1)[1]))
+        elif data.startswith("co:exec:"):
+            view, markup = cashout_execute(chat_id, int(data.rsplit(":", 1)[1])), None
+        else:
+            return
         payload = {"chat_id": chat_id, "message_id": cb["message"]["message_id"],
-                   "text": view, "parse_mode": "HTML"}
+                   "text": view, "parse_mode": "HTML",
+                   "link_preview_options": {"is_disabled": True}}
         if markup:
             payload["reply_markup"] = markup
         tg_call("editMessageText", payload)

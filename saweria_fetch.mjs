@@ -1,10 +1,13 @@
-// Ambil data API Saweria lewat Chromium headless di box.
-// Cloudflare memblokir curl/urllib dari IP server (fingerprint TLS),
+// Ambil/kirim data API Saweria lewat Chromium headless di box.
+// Cloudflare memblokir klien non-browser dari IP server (fingerprint TLS),
 // tapi browser asli lolos. Token dibaca dari env SAWERIA_TOKEN.
 // Pakai: node saweria_fetch.mjs /donations/balance
+//        node saweria_fetch.mjs /path POST '{"amount":50000}'
 import puppeteer from "puppeteer-core";
 
 const path = process.argv[2];
+const method = (process.argv[3] || "GET").toUpperCase();
+const bodyJson = process.argv[4] || null;
 const token = process.env.SAWERIA_TOKEN || "";
 if (!path || !token) {
   console.error(JSON.stringify({ error: "path/token kosong" }));
@@ -28,14 +31,27 @@ try {
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(navigator, "webdriver", { get: () => undefined });
   });
-  await page.goto("https://backend.saweria.co/", { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
-  console.error("page:", page.url(), await page.title().catch(() => "?"));
-  const result = await page.evaluate(async (p, t) => {
-    const r = await fetch("https://backend.saweria.co" + p, {
-      headers: { Authorization: t, Accept: "application/json" },
-    });
-    return { status: r.status, body: await r.text() };
-  }, path, token);
+  await page
+    .goto("https://backend.saweria.co/", { waitUntil: "domcontentloaded", timeout: 45000 })
+    .catch(() => {});
+  const result = await page.evaluate(
+    async (p, t, m, b) => {
+      const opts = {
+        method: m,
+        headers: { Authorization: t, Accept: "application/json" },
+      };
+      if (b) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = b;
+      }
+      const r = await fetch("https://backend.saweria.co" + p, opts);
+      return { status: r.status, body: await r.text() };
+    },
+    path,
+    token,
+    method,
+    bodyJson
+  );
   console.log(JSON.stringify(result));
 } finally {
   await browser.close();
