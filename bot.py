@@ -19,6 +19,7 @@ import hmac
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -46,7 +47,13 @@ def load_env_file(path):
 load_env_file(os.environ.get("SAWERIA_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "saweria.env")))
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")
+# Multi-admin: ADMIN_CHAT_ID boleh berisi beberapa chat ID dipisah koma,
+# mis. ADMIN_CHAT_ID=111111,222222 (ADMIN_CHAT_IDS juga diterima).
+ADMIN_CHAT_IDS = [
+    cid.strip()
+    for cid in re.split(r"[,;\s]+", os.environ.get("ADMIN_CHAT_IDS") or os.environ.get("ADMIN_CHAT_ID", ""))
+    if cid.strip()
+]
 SAWERIA_TOKEN = os.environ.get("SAWERIA_TOKEN", "")
 SAWERIA_STREAM_KEY = os.environ.get("SAWERIA_STREAM_KEY", "")
 SAWERIA_CF_CLEARANCE = os.environ.get("SAWERIA_CF_CLEARANCE", "")
@@ -56,6 +63,14 @@ WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "/saweria-webhook")
 WEBHOOK_HOST = os.environ.get("WEBHOOK_HOST", "127.0.0.1")
 WEBHOOK_PORT = int(os.environ.get("WEBHOOK_PORT", "8787"))
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"  # 1 = cetak pesan, jangan kirim ke Telegram
+# Rekonsiliasi donasi yang webhook-nya kelewat (mis. box jeda paksa):
+# cek berkala daftar transaksi, kirim notifikasi susulan untuk yang belum
+# pernah dinotifikasi. Interval menit; 0 = mati.
+RECONCILE_INTERVAL_MIN = int(os.environ.get("RECONCILE_INTERVAL_MIN", "30"))
+NOTIFIED_STATE_FILE = os.environ.get(
+    "NOTIFIED_STATE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "notified_donations.json"),
+)
 
 SAWERIA_API = "https://backend.saweria.co"
 DONATION_LINK = f"https://saweria.co/{SAWERIA_USERNAME}"
@@ -460,6 +475,146 @@ HELP_TEXT = (
 )
 
 
+# ------------------------------------------------- rekonsiliasi donasi susulan
+# Webhook hanya jalan kalau box hidup saat donasi masuk. Box free plan jeda
+# paksa ±2 jam 20 menit tiap ±10 jam 20 menit, jadi donasi yang masuk saat
+# jeda bisa tidak pernah dinotifikasi. Thread ini mengecek daftar transaksi
+# berkala dan mengirim notifikasi susulan untuk donasi yang belum tercatat
+# pernah dinotifikasi (dedupe pakai id transaksi + sidik jari
+# nominal/nama/pesan, karena id webhook belum tentu sama dengan id transaksi).
+
+_state_lock = threading.Lock()
+
+
+def _donation_fingerprint(amount, name, message):
+    raw = f"{int(round(float(amount or 0)))}|{str(name or '').strip().lower()}|{str(message or '').strip()}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _load_notified_state():
+    try:
+        with open(NOTIFIED_STATE_FILE, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if isinstance(state, dict):
+            state.setdefault("ids", [])
+            state.setdefault("fingerprints", [])
+            state.setdefault("initialized", False)
+            return state
+    except (OSError, ValueError):
+        pass
+    return {"ids": [], "fingerprints": [], "initialized": False}
+
+
+def _save_notified_state(state):
+    now = time.time()
+    state["ids"] = state["ids"][-500:]
+    state["fingerprints"] = [
+        f for f in state["fingerprints"] if now - f.get("ts", 0) < 7 * 86400
+    ][-500:]
+    tmp = NOTIFIED_STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, NOTIFIED_STATE_FILE)
+
+
+def record_notified(tx_id, amount, name, message):
+    """Catat donasi yang sudah dinotifikasi (dipanggil handler webhook)."""
+    with _state_lock:
+        state = _load_notified_state()
+        if tx_id and str(tx_id) not in state["ids"]:
+            state["ids"].append(str(tx_id))
+        fp = _donation_fingerprint(amount, name, message)
+        if fp not in [f.get("fp") for f in state["fingerprints"]]:
+            state["fingerprints"].append({"fp": fp, "ts": time.time()})
+        state["initialized"] = True
+        _save_notified_state(state)
+
+
+def _tx_fields(tx):
+    donator = tx.get("donator") or {}
+    name = _pick(tx, "donator_name", "donatorName") or _pick(
+        donator, "name", "username", default="Anonim")
+    amount = float(_pick(tx, "amount_raw", "amountRaw", "amount", default=0) or 0)
+    message = _pick(tx, "message", default="")
+    tx_id = str(_pick(tx, "id", "_id", default="") or "")
+    status = str(_pick(tx, "status", default="") or "").upper()
+    typ = str(_pick(tx, "type", default="") or "").lower()
+    return tx_id, amount, name, message, status, typ
+
+
+def reconcile_once():
+    """Satu putaran cek transaksi; kembalikan jumlah notifikasi susulan."""
+    txs = get_transactions(1, 20)
+    incoming = []
+    for tx in txs:
+        tx_id, amount, name, message, status, typ = _tx_fields(tx)
+        if amount <= 0 or typ in ("cashout", "withdraw", "disbursement"):
+            continue
+        if status not in ("SUCCESS", ""):
+            continue
+        incoming.append((tx_id, amount, name, message))
+    with _state_lock:
+        state = _load_notified_state()
+        if not state["initialized"]:
+            # Pemasangan pertama: catat yang sudah ada tanpa notifikasi,
+            # supaya donasi lama tidak terkirim ulang sebagai susulan.
+            for tx_id, amount, name, message in incoming:
+                if tx_id and tx_id not in state["ids"]:
+                    state["ids"].append(tx_id)
+                state["fingerprints"].append(
+                    {"fp": _donation_fingerprint(amount, name, message),
+                     "ts": time.time()})
+            state["initialized"] = True
+            _save_notified_state(state)
+            log(f"Rekonsiliasi: {len(incoming)} transaksi lama dicatat, tanpa notifikasi.")
+            return 0
+        known_ids = set(state["ids"])
+        known_fps = {f.get("fp") for f in state["fingerprints"]}
+        sent = 0
+        for tx_id, amount, name, message in reversed(incoming):
+            fp = _donation_fingerprint(amount, name, message)
+            if (tx_id and tx_id in known_ids) or fp in known_fps:
+                if tx_id and tx_id not in known_ids:
+                    state["ids"].append(tx_id)
+                    known_ids.add(tx_id)
+                continue
+            lines = [
+                "🎉 <b>DONASI MASUK</b> <i>(susulan)</i>",
+                f"💵 <b>{rupiah(amount)}</b>",
+                f"👤 Dari <b>{html.escape(str(name))}</b>",
+            ]
+            if message:
+                lines.append(f"<blockquote>{html.escape(str(message))}</blockquote>")
+            lines.append(
+                "<i>Webhook-nya kelewat (box sempat jeda), "
+                "ketahuan dari cek transaksi berkala.</i>")
+            for admin_id in ADMIN_CHAT_IDS:
+                tg_send(admin_id, "\n".join(lines))
+            log("Rekonsiliasi: notifikasi susulan", tx_id, amount)
+            if tx_id:
+                state["ids"].append(tx_id)
+                known_ids.add(tx_id)
+            state["fingerprints"].append({"fp": fp, "ts": time.time()})
+            known_fps.add(fp)
+            sent += 1
+        _save_notified_state(state)
+        return sent
+
+
+def reconcile_loop():
+    if RECONCILE_INTERVAL_MIN <= 0:
+        log("Rekonsiliasi donasi susulan mati (RECONCILE_INTERVAL_MIN=0).")
+        return
+    log(f"Rekonsiliasi donasi susulan jalan tiap {RECONCILE_INTERVAL_MIN} menit.")
+    time.sleep(120)  # beri waktu proses utama settle dulu
+    while True:
+        try:
+            reconcile_once()
+        except Exception as exc:  # token kedaluwarsa/Cloudflare: log saja, jangan spam
+            log("Rekonsiliasi gagal (dilewati):", exc)
+        time.sleep(RECONCILE_INTERVAL_MIN * 60)
+
+
 # ------------------------------------------------------------------- webhook
 
 def verify_signature(payload, signature):
@@ -495,8 +650,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._reply(401, {"ok": False, "error": "invalid signature"})
             return
         log("Webhook donasi:", payload.get("id"), payload.get("amount_raw"))
-        if ADMIN_CHAT_ID:
-            tg_send(ADMIN_CHAT_ID, format_donation_notification(payload))
+        notification = format_donation_notification(payload)
+        for admin_id in ADMIN_CHAT_IDS:
+            tg_send(admin_id, notification)
+        try:
+            record_notified(
+                payload.get("id"),
+                _pick(payload, "amount_raw", "amountRaw", "amount", default=0),
+                _pick(payload, "donator_name", "donatorName", default="Anonim"),
+                _pick(payload, "message", default=""),
+            )
+        except Exception as exc:
+            log("Catat notifikasi webhook gagal:", exc)
         self._reply(200, {"ok": True})
 
     def _reply(self, code, obj):
@@ -520,7 +685,7 @@ def run_webhook_server():
 # ------------------------------------------------------------------ bot loop
 
 def is_admin(chat_id):
-    return str(chat_id) == str(ADMIN_CHAT_ID)
+    return str(chat_id) in ADMIN_CHAT_IDS
 
 
 def handle_message(msg):
@@ -625,11 +790,15 @@ def run_bot():
 
 
 def main():
-    if not ADMIN_CHAT_ID:
+    if not ADMIN_CHAT_IDS:
         log("PERINGATAN: ADMIN_CHAT_ID kosong, notifikasi & menu tidak akan terkirim ke siapa pun.")
+    else:
+        log(f"Admin terdaftar: {len(ADMIN_CHAT_IDS)} chat")
     if not SAWERIA_STREAM_KEY:
         log("PERINGATAN: SAWERIA_STREAM_KEY kosong, verifikasi signature webhook MATI.")
     threading.Thread(target=run_webhook_server, daemon=True).start()
+    if SAWERIA_TOKEN and ADMIN_CHAT_IDS:
+        threading.Thread(target=reconcile_loop, daemon=True).start()
     run_bot()
     # Kalau bot polling mati (token kosong), jaga proses tetap hidup untuk webhook.
     while True:

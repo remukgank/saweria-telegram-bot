@@ -1,0 +1,1 @@
+{"dependencies":{"puppeteer-core":"^26.1.0","puppeteer-extra":"^3.3.6","puppeteer-extra-plugin-stealth":"^2.11.2"},"name":"saweria-telegram-bot","private":true,"type":"module"}

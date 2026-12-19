@@ -5,7 +5,8 @@ Notifikasi donasi masuk real-time (webhook resmi Saweria) + menu Telegram:
 🔗 Link Donasi + QR · ❓ Bantuan.
 
 Satu file `bot.py`, hanya stdlib Python 3.10+ (QR opsional: `pip install qrcode[pil]`).
-Bot hanya melayani `ADMIN_CHAT_ID`; chat lain diabaikan.
+Bot hanya melayani admin di `ADMIN_CHAT_ID` (multi-admin: beberapa chat ID
+dipisah koma, semua dapat notifikasi dan akses menu yang sama); chat lain diabaikan.
 
 ## Cara kerja
 
@@ -18,7 +19,8 @@ Bot hanya melayani `ADMIN_CHAT_ID`; chat lain diabaikan.
   `/transactions?page=&page_size=`) dengan header `Authorization` = JWT sesi.
   Cloudflare memblokir klien non-browser dari IP server, jadi request
   dijalankan lewat Chromium headless di box (`saweria_fetch.mjs`,
-  puppeteer-core + stealth UA/`navigator.webdriver`).
+  puppeteer-extra + plugin stealth; stealth manual UA/`navigator.webdriver`
+  tidak lagi lolos challenge Cloudflare sejak 16 Des 2026).
   JWT berlaku ±72 jam — token harus diperbarui berkala; bot akan bilang
   kalau token kedaluwarsa.
 - **Cairkan**: menu 🏧 menampilkan saldo siap cair, biaya, dan bersih
@@ -31,12 +33,12 @@ Bot hanya melayani `ADMIN_CHAT_ID`; chat lain diabaikan.
 ## Pasang di box InstaBox
 
 ```bash
-mkdir -p ~/saweria-bot && cp bot.py saweria_fetch.mjs saweria.env.example ~/saweria-bot/
+mkdir -p ~/saweria-bot && cp bot.py saweria_fetch.mjs package.json saweria.env.example ~/saweria-bot/
 cd ~/saweria-bot
 cp saweria.env.example saweria.env && chmod 600 saweria.env
 nano saweria.env   # isi semua nilai (lihat langkah pengguna di bawah)
 pip install --user qrcode[pil]   # opsional, untuk QR
-npm init -y && npm install puppeteer-core   # helper Chromium untuk API Saweria
+npm install   # puppeteer-core + puppeteer-extra + plugin stealth (package.json)
 # butuh chromium + node terpasang di box (CHROMIUM_PATH bila path-nya beda)
 
 mkdir -p ~/.config/systemd/user
@@ -46,22 +48,26 @@ systemctl --user enable --now saweria-bot
 systemctl --user status saweria-bot
 ```
 
-Catatan: box free plan pause setelah 8 jam jalan terus — selama pause,
-notifikasi webhook bisa gagal terkirim dan bot tidak merespons.
+Catatan: box free plan pause setelah ±8 jam jalan terus (jeda ±2 jam
+20 menit) — selama pause webhook tidak bisa masuk dan bot tidak
+merespons. Karena itu bot punya **rekonsiliasi donasi susulan**: tiap
+30 menit bot mengecek daftar transaksi dan mengirim notifikasi
+"DONASI MASUK (susulan)" ke semua admin untuk donasi yang webhook-nya
+kelewat, dengan dedupe id transaksi + sidik jari nominal/nama/pesan
+supaya donasi yang webhook-nya berhasil tidak dobel. Pemasangan
+pertama hanya mencatat transaksi lama tanpa notifikasi.
 
 ## Endpoint publik HTTPS untuk webhook
 
-Saweria butuh URL HTTPS publik. Opsi termudah dari box: **Cloudflare Tunnel**.
+Saweria butuh URL HTTPS publik. Di InstaBox pakai **port stabil**
+bawaan platform (URL tetap, tidak berubah tiap box bangun) yang
+mengarah ke port bot (8787) — daftarkan URL itu di Saweria sekali,
+selesai. Cloudflare Tunnel hanya alternatif kalau platform tidak
+menyediakan port publik stabil; tunnel cepat URL-nya acak dan berubah
+tiap restart, jadi URL di Saweria harus diganti terus.
 
-```bash
-# unduh cloudflared, lalu tunnel cepat (URL acak, berubah tiap restart):
-cloudflared tunnel --url http://127.0.0.1:8787
-# atau tunnel bernama dengan domain sendiri (URL tetap) — lebih disarankan
-# supaya tidak perlu ganti URL di Saweria tiap box bangun.
-```
-
-URL yang didaftarkan di Saweria = `https://<tunnel>` + `WEBHOOK_PATH`
-(mis. `https://abc.trycloudflare.com/saweria-wh-9f3ka7x2`).
+URL yang didaftarkan di Saweria = `https://<host-port-stabil>` +
+`WEBHOOK_PATH` (path acak rahasia dari `saweria.env`).
 Path acak + verifikasi signature = dua lapis pengaman.
 
 ## Langkah yang harus dilakukan pengguna
@@ -69,7 +75,7 @@ Path acak + verifikasi signature = dua lapis pengaman.
 1. **Buat bot di BotFather** (`/newbot`), salin tokennya →
    `TELEGRAM_BOT_TOKEN` di `saweria.env` box. Jangan kirim token lewat chat.
 2. **Chat ID admin**: kirim `/id` ke bot faucet Sepolia yang sudah ada,
-   atau tanya agen. Isi ke `ADMIN_CHAT_ID`.
+   atau tanya agen. Isi ke `ADMIN_CHAT_ID` (boleh beberapa ID dipisah koma).
 3. **Token sesi Saweria**: login saweria.co di Chrome → DevTools (F12) →
    tab Network → refresh halaman transaksi → klik request ke
    `backend.saweria.co` → salin nilai header `Authorization` →
@@ -78,8 +84,8 @@ Path acak + verifikasi signature = dua lapis pengaman.
 4. **Stream key**: dari URL widget overlay Saweria (parameter `streamKey`
    di Overlay → Alert) → `SAWERIA_STREAM_KEY`. Jangan tampilkan ke publik.
 5. **Daftarkan webhook**: Saweria → Integration → Webhook (umum) →
-   isi URL tunnel + `WEBHOOK_PATH`, aktifkan. Webhook Discord yang sudah
-   aktif tidak terganggu.
+   isi URL port stabil + `WEBHOOK_PATH`, aktifkan. Webhook Discord yang
+   sudah aktif tidak terganggu.
 6. Uji: kirim `/start` ke bot, cek menu Saldo; lalu donasi uji kecil /
    tombol Test di Integration untuk memastikan notifikasi masuk.
 
